@@ -9,48 +9,54 @@ npm run dev:server
 npm run dev:web
 ```
 
-The API listens on port `3001` and the Vite frontend on port `5173`.
+The API listens on port `3001` and the Vite frontend on port `5173`. Local
+development uses temporary filesystem workspaces and in-memory job state.
 
-Set `VITE_API_URL` if the frontend is served from a host different from the API.
-In development, the API allows the Vite origins `localhost:5173` and
-`127.0.0.1:5173` even when `CORS_ORIGIN` is set for the production origin.
+## Vercel deployment
+
+The root `vercel.json` configures a static Vite frontend, serverless API
+functions, an analysis queue consumer, and daily cleanup. Import the GitHub
+repository into Vercel and deploy with the detected settings:
+
+- Install command: `npm ci`
+- Build command: `npm run build && npm run build:web`
+- Output directory: `web/dist`
+
+Connect these Vercel services to the project:
+
+1. **Neon Postgres**: provide `DATABASE_URL`.
+2. **Private Vercel Blob**: provide `BLOB_READ_WRITE_TOKEN`. Uploads go directly
+   from the browser to Blob storage, bypassing the Vercel Function request-size
+   limit.
+3. **Vercel Queues**: enable Queues for the project. The
+   `expressflow-analysis` topic and its consumer are configured in
+   `vercel.json`.
+
+Add a strong random `CRON_SECRET` to the Vercel environment settings to protect
+the scheduled cleanup endpoint. Add `EXPRESSFLOW_LLM_API_KEY` to enable the
+optional LLM assistant. The LLM endpoint and model can be overridden with
+`EXPRESSFLOW_LLM_ENDPOINT` and `EXPRESSFLOW_LLM_MODEL`.
+
+The API and frontend use the same origin, so `VITE_API_URL` and `CORS_ORIGIN`
+are not needed for this deployment. Vercel provides the Queue credentials to
+the functions.
+
+## Storage and runtime behavior
+
+Uploaded archives are stored in a private Blob store. Job metadata, analysis
+results, and patches are stored in Neon Postgres. Analysis runs through a
+Vercel Queue consumer and can be retried after a failed invocation.
+
+Analysis sessions expire after 30 minutes. Expired jobs are no longer
+accessible; a scheduled daily cleanup removes their database records and
+uploaded archives. Vercel Functions have a maximum execution time, so unusually
+large projects may need to be split into smaller uploads.
 
 Directory uploads preserve relative paths and skip dependency/build folders
-such as `node_modules`, `.git`, `dist` and `coverage`. The directory upload limit
-is 50 MB total and 5,000 files.
+such as `node_modules`, `.git`, `dist`, and `coverage`. The directory upload
+limit is 50 MB total and 5,000 files. Uploaded projects are never executed.
 
-## Environment variables
-
-- `PORT`: backend listening port (default `3001`)
-- `CORS_ORIGIN`: allowed frontend origin (default `http://localhost:5173`)
-- `EXPRESSFLOW_LLM_API_KEY`: optional LLM provider API key
-- `EXPRESSFLOW_LLM_ENDPOINT`: optional OpenAI-compatible chat-completions endpoint
-- `EXPRESSFLOW_LLM_MODEL`: optional provider model name
-
-Static analysis and ZIP uploads do not require LLM configuration.
-The example configuration uses Groq's `openai/gpt-oss-20b` model. Check the
-provider's current model list and plan access if choosing another model.
-
-## Hosting guidance
-
-The repository's `render.yaml` configures a single native Node.js web service.
-In Render, create a Blueprint from the GitHub repository; it installs
-dependencies, builds the API and frontend, and starts the API server. The
-server serves the frontend from the same origin, so no separate frontend
-service or `VITE_API_URL` is needed.
-
-Set optional LLM environment variables in the Render service settings. Render
-provides `PORT` automatically. Upload workspaces use temporary storage and
-expire after 30 minutes; jobs and patches are kept in memory, so an instance
-restart removes active sessions.
-
-If you later host the frontend separately, set `CORS_ORIGIN` to its public
-origin and configure `VITE_API_URL` when building the frontend. A shared upload
-store and durable job queue are required before horizontal scaling.
-
-Uploaded projects are never executed.
-
-The browser remembers the active analysis ID and workspace tab so refreshing the
-page restores results while the backend process and temporary job are still
-available. Use **Switch project** to upload another ZIP or directory without
-discarding the current workspace unless the new upload succeeds.
+The browser remembers the active analysis ID and workspace tab so refreshing
+the page restores results while the 30-minute job session remains available.
+Use **Switch project** to upload another ZIP or directory without discarding
+the current workspace unless the new upload succeeds.

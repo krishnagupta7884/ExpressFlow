@@ -2,11 +2,12 @@ import "dotenv/config";
 import * as express from "express";
 import * as fs from "fs";
 import * as path from "path";
+import { randomUUID } from "crypto";
 import multer from "multer";
 import AdmZip from "adm-zip";
 import { parseSourceCode } from "..";
 import { JobManager } from "./jobManager";
-import { analyzeWorkspace } from "./analysisService";
+import { JobStore } from "./jobStore";
 import {
   hasTraversal,
   MAX_FILES,
@@ -14,17 +15,11 @@ import {
   validateAndExtractZip,
 } from "./uploadService";
 
-export function createServerApp(jobManager = new JobManager()) {
+export function createServerApp(
+  jobManager: JobStore = new JobManager(),
+  options: { serveStatic?: boolean } = {},
+) {
   const app = express.default();
-  const patches = new Map<string, {
-    id: string;
-    jobId: string;
-    filePath: string;
-    originalCode: string;
-    suggestedCode: string;
-    findingId?: string;
-    status: "pending" | "accepted" | "rejected";
-  }>();
   app.disable("x-powered-by");
   app.use(express.json({ limit: "1mb" }));
 
@@ -64,6 +59,10 @@ export function createServerApp(jobManager = new JobManager()) {
   });
 
   app.post("/api/projects/upload", (req, res, next) => {
+    if (jobManager.storageMode === "vercel") {
+      next();
+      return;
+    }
     receiveUpload(req, res, (error) => {
       if (error) {
         const message = error.message === "File too large"
@@ -77,6 +76,33 @@ export function createServerApp(jobManager = new JobManager()) {
   }, async (req, res) => {
     let createdJobId: string | undefined;
     try {
+      if (jobManager.storageMode === "vercel") {
+        const { blobPath, originalName, uploadedFiles, totalBytes, uploadType } = req.body || {};
+        if (
+          typeof blobPath !== "string" ||
+          typeof originalName !== "string" ||
+          !Number.isInteger(uploadedFiles) ||
+          uploadedFiles < 1 ||
+          uploadedFiles > MAX_FILES ||
+          !Number.isFinite(totalBytes) ||
+          totalBytes < 0 ||
+          totalBytes > MAX_UPLOAD_BYTES ||
+          (uploadType !== "zip" && uploadType !== "directory")
+        ) {
+          res.status(400).json({ error: "Invalid uploaded project metadata." });
+          return;
+        }
+        const metadata = await jobManager.createBlobProject({
+          blobPath,
+          originalName: originalName.slice(0, 255),
+          uploadedFiles,
+          totalBytes,
+          uploadType,
+        });
+        res.status(201).json({ job: metadata });
+        return;
+      }
+
       const files = req.files as { [fieldName: string]: Express.Multer.File[] };
       const zip = files?.project?.[0];
       const directoryFiles = files?.files || [];
@@ -90,15 +116,16 @@ export function createServerApp(jobManager = new JobManager()) {
       }
 
       const originalName = zip?.originalname || "directory-project";
-      const metadata = jobManager.createWorkspace(originalName, zip ? 1 : directoryFiles.length, zip?.size || directoryFiles.reduce((sum, file) => sum + file.size, 0));
+      const metadata = await jobManager.createWorkspace(originalName, zip ? 1 : directoryFiles.length, zip?.size || directoryFiles.reduce((sum, file) => sum + file.size, 0));
       createdJobId = metadata.jobId;
 
       if (zip) {
         if (!zip.originalname.toLowerCase().endsWith(".zip")) {
-          jobManager.delete(metadata.jobId);
+          await jobManager.delete(metadata.jobId);
           res.status(400).json({ error: "The uploaded project must be a ZIP archive." });
           return;
         }
+        if (!metadata.workspaceRoot) throw new Error("The local project workspace could not be created.");
         const zipPath = path.join(metadata.workspaceRoot, "upload.zip");
         fs.writeFileSync(zipPath, zip.buffer);
         const result = validateAndExtractZip(zipPath, path.join(metadata.workspaceRoot, "project"));
@@ -106,6 +133,7 @@ export function createServerApp(jobManager = new JobManager()) {
         metadata.uploadedFiles = result.fileCount;
         metadata.totalBytes = result.bytes;
       } else {
+        if (!metadata.workspaceRoot) throw new Error("The local project workspace could not be created.");
         const projectRoot = path.join(metadata.workspaceRoot, "project");
         const rawPaths = req.body.relativePaths;
         const relativePaths = Array.isArray(rawPaths)
@@ -137,49 +165,49 @@ export function createServerApp(jobManager = new JobManager()) {
 
       res.status(201).json({ job: metadata });
     } catch (error: any) {
-      if (createdJobId) jobManager.delete(createdJobId);
+      if (createdJobId) await jobManager.delete(createdJobId);
       if (res.headersSent) return;
       res.status(400).json({ error: error?.message || "Invalid project upload." });
     }
   });
 
   app.post("/api/jobs/:jobId/analyze", async (req, res) => {
-    const job = jobManager.get(req.params.jobId);
+    const job = await jobManager.get(req.params.jobId);
     if (!job) {
       res.status(404).json({ error: "Analysis job not found." });
       return;
     }
-    if (job.status === "running") {
+    if (
+      job.status === "completed" ||
+      job.status === "running" ||
+      (job.status === "queued" && job.analysisRunId)
+    ) {
       res.status(202).json({ job });
       return;
     }
 
-    jobManager.update(job.jobId, { status: "running", progress: 10, statusMessage: "Loading source files..." });
-    res.status(202).json({ job: jobManager.get(job.jobId) });
-
-    setImmediate(async () => {
-      try {
-        const workspaceProject = path.join(job.workspaceRoot, "project");
-        jobManager.update(job.jobId, { progress: 35, statusMessage: "Parsing AST and building IR..." });
-        const result = await analyzeWorkspace(workspaceProject);
-        jobManager.setResult(job.jobId, result);
-        jobManager.update(job.jobId, {
-          status: "completed",
-          progress: 100,
-          statusMessage: "Static analysis completed.",
-        });
-      } catch (error: any) {
-        jobManager.update(job.jobId, {
-          status: "failed",
-          progress: 100,
-          statusMessage: error?.message || "Static analysis failed.",
-        });
-      }
+    const runId = randomUUID();
+    const queuedJob = await jobManager.update(job.jobId, {
+      analysisRunId: runId,
+      status: "queued",
+      progress: 0,
+      statusMessage: "Analysis queued.",
     });
+    try {
+      await jobManager.enqueueAnalysis(job.jobId, runId);
+      res.status(202).json({ job: queuedJob });
+    } catch (error) {
+      await jobManager.update(job.jobId, {
+        status: "failed",
+        progress: 100,
+        statusMessage: error instanceof Error ? error.message : "Could not queue analysis.",
+      });
+      res.status(503).json({ error: "Analysis could not be queued." });
+    }
   });
 
-  app.get("/api/jobs/:jobId/status", (req, res) => {
-    const job = jobManager.get(req.params.jobId);
+  app.get("/api/jobs/:jobId/status", async (req, res) => {
+    const job = await jobManager.get(req.params.jobId);
     if (!job) {
       res.status(404).json({ error: "Analysis job not found." });
       return;
@@ -187,22 +215,22 @@ export function createServerApp(jobManager = new JobManager()) {
     res.json({ job });
   });
 
-  app.get("/api/jobs/:jobId/results", (req, res) => {
-    const job = jobManager.get(req.params.jobId);
+  app.get("/api/jobs/:jobId/results", async (req, res) => {
+    const job = await jobManager.get(req.params.jobId);
     if (!job) {
       res.status(404).json({ error: "Analysis job not found." });
       return;
     }
-    const result = jobManager.getResult(job.jobId);
+    const result = await jobManager.getResult(job.jobId);
     if (!result) {
       res.status(202).json({ job, status: "pending" });
       return;
     }
-    res.json({ job, result });
+    res.json({ job, result, comparison: await jobManager.getComparison(job.jobId) });
   });
 
-  app.get(/^\/api\/jobs\/([^/]+)\/files\/(.+)$/, (req, res) => {
-    const job = jobManager.get(req.params[0]);
+  app.get(/^\/api\/jobs\/([^/]+)\/files\/(.+)$/, async (req, res) => {
+    const job = await jobManager.get(req.params[0]);
     if (!job) {
       res.status(404).json({ error: "Analysis job not found." });
       return;
@@ -220,30 +248,28 @@ export function createServerApp(jobManager = new JobManager()) {
       res.status(400).json({ error: "Invalid source file path." });
       return;
     }
-    const projectRoot = path.resolve(job.workspaceRoot, "project");
-    const target = path.resolve(projectRoot, ...relative.split("/"));
-    if (!target.startsWith(projectRoot + path.sep)) {
-      res.status(400).json({ error: "Invalid source file path." });
-      return;
-    }
-    if (!fs.existsSync(target) || !fs.statSync(target).isFile()) {
-      res.status(404).json({ error: "Source file not found." });
-      return;
-    }
-    res.type("text/plain").send(fs.readFileSync(target, "utf8"));
+    await jobManager.withWorkspace(job.jobId, async (projectRoot) => {
+      const target = path.resolve(projectRoot, ...relative.split("/"));
+      if (!target.startsWith(projectRoot + path.sep)) {
+        res.status(400).json({ error: "Invalid source file path." });
+        return;
+      }
+      if (!fs.existsSync(target) || !fs.statSync(target).isFile()) {
+        res.status(404).json({ error: "Source file not found." });
+        return;
+      }
+      res.type("text/plain").send(fs.readFileSync(target, "utf8"));
+    });
   });
 
-  app.get("/api/jobs/:jobId/download", (req, res) => {
-    const job = jobManager.get(req.params.jobId);
+  app.get("/api/jobs/:jobId/download", async (req, res) => {
+    const job = await jobManager.get(req.params.jobId);
     if (!job) {
       res.status(404).json({ error: "Analysis job not found." });
       return;
     }
-    const projectRoot = path.join(job.workspaceRoot, "project");
-    const zip = new AdmZip();
-    zip.addLocalFolder(projectRoot);
     res.attachment("expressflow-project.zip");
-    res.type("application/zip").send(zip.toBuffer());
+    res.type("application/zip").send(await jobManager.getArchive(job.jobId));
   });
 
   async function callLlm(prompt: string): Promise<string> {
@@ -301,7 +327,7 @@ export function createServerApp(jobManager = new JobManager()) {
   app.post("/api/jobs/:jobId/ai/explain", async (req, res) => {
     try {
       const findingId = String(req.body?.findingId || "");
-      const result = jobManager.getResult(req.params.jobId) as any;
+      const result = await jobManager.getResult(req.params.jobId) as any;
       const finding = result?.security?.violations?.find((item: any) => item.id === findingId);
       if (!finding) {
         res.status(404).json({ error: "Security finding not found." });
@@ -320,13 +346,13 @@ export function createServerApp(jobManager = new JobManager()) {
   app.post("/api/jobs/:jobId/ai/fix", async (req, res) => {
     try {
       const findingId = String(req.body?.findingId || "");
-      const result = jobManager.getResult(req.params.jobId) as any;
+      const result = await jobManager.getResult(req.params.jobId) as any;
       const finding = result?.security?.violations?.find((item: any) => item.id === findingId);
       if (!finding) {
         res.status(404).json({ error: "Security finding not found." });
         return;
       }
-      const job = jobManager.get(req.params.jobId);
+      const job = await jobManager.get(req.params.jobId);
       if (!job) {
         res.status(404).json({ error: "Analysis job not found." });
         return;
@@ -336,13 +362,15 @@ export function createServerApp(jobManager = new JobManager()) {
         res.status(400).json({ error: "Invalid finding source path." });
         return;
       }
-      const absolute = path.resolve(job.workspaceRoot, "project", ...sourcePath.split("/"));
-      const projectRoot = path.resolve(job.workspaceRoot, "project");
-      if (!absolute.startsWith(projectRoot + path.sep) || !fs.existsSync(absolute)) {
+      const originalCode = await jobManager.withWorkspace(job.jobId, async (projectRoot) => {
+        const absolute = path.resolve(projectRoot, ...sourcePath.split("/"));
+        if (!absolute.startsWith(projectRoot + path.sep) || !fs.existsSync(absolute)) return undefined;
+        return fs.readFileSync(absolute, "utf8");
+      });
+      if (originalCode === undefined) {
         res.status(404).json({ error: "Finding source file is unavailable." });
         return;
       }
-      const originalCode = fs.readFileSync(absolute, "utf8");
       const prompt =
         `Generate a proposed code correction for this actual ExpressFlow finding.\n` +
         `Finding:\n${JSON.stringify(finding)}\n\nSource file ${sourcePath}:\n${originalCode.slice(0, 50000)}\n\n` +
@@ -360,8 +388,8 @@ export function createServerApp(jobManager = new JobManager()) {
         res.status(502).json({ error: "LLM did not produce a valid proposed patch." });
         return;
       }
-      const patchId = `${req.params.jobId}-${Date.now()}-${patches.size + 1}`;
-      patches.set(patchId, {
+      const patchId = randomUUID();
+      await jobManager.createPatch({
         id: patchId,
         jobId: req.params.jobId,
         filePath: sourcePath,
@@ -386,7 +414,7 @@ export function createServerApp(jobManager = new JobManager()) {
   app.post("/api/jobs/:jobId/ai/optimize", async (req, res) => {
     try {
       const filePath = String(req.body?.filePath || "");
-      const job = jobManager.get(req.params.jobId);
+      const job = await jobManager.get(req.params.jobId);
       if (!job) {
         res.status(404).json({ error: "Analysis job not found." });
         return;
@@ -395,13 +423,15 @@ export function createServerApp(jobManager = new JobManager()) {
         res.status(400).json({ error: "Invalid source file path." });
         return;
       }
-      const absolute = path.resolve(job.workspaceRoot, "project", ...filePath.split("/"));
-      const projectRoot = path.resolve(job.workspaceRoot, "project");
-      if (!absolute.startsWith(projectRoot + path.sep) || !fs.existsSync(absolute)) {
+      const code = await jobManager.withWorkspace(job.jobId, async (projectRoot) => {
+        const absolute = path.resolve(projectRoot, ...filePath.split("/"));
+        if (!absolute.startsWith(projectRoot + path.sep) || !fs.existsSync(absolute)) return undefined;
+        return fs.readFileSync(absolute, "utf8");
+      });
+      if (code === undefined) {
         res.status(404).json({ error: "Source file not found." });
         return;
       }
-      const code = fs.readFileSync(absolute, "utf8");
       const prompt =
         `Suggest code-quality optimisations for this Express.js source. Distinguish security changes from readability/organisation changes.\n` +
         `Do not change intended behavior. Source:\n${code.slice(0, 50000)}`;
@@ -412,8 +442,8 @@ export function createServerApp(jobManager = new JobManager()) {
     }
   });
 
-  app.get("/api/patches/:patchId", (req, res) => {
-    const patch = patches.get(req.params.patchId);
+  app.get("/api/patches/:patchId", async (req, res) => {
+    const patch = await jobManager.getPatch(req.params.patchId);
     if (!patch) {
       res.status(404).json({ error: "Patch not found." });
       return;
@@ -431,8 +461,8 @@ export function createServerApp(jobManager = new JobManager()) {
     });
   });
 
-  app.post("/api/patches/:patchId/accept", (req, res) => {
-    const patch = patches.get(req.params.patchId);
+  app.post("/api/patches/:patchId/accept", async (req, res) => {
+    const patch = await jobManager.getPatch(req.params.patchId);
     if (!patch) {
       res.status(404).json({ error: "Patch not found." });
       return;
@@ -441,28 +471,13 @@ export function createServerApp(jobManager = new JobManager()) {
       res.status(409).json({ error: `Patch has already been ${patch.status}.` });
       return;
     }
-    const job = jobManager.get(patch.jobId);
+    const job = await jobManager.get(patch.jobId);
     if (!job) {
       res.status(404).json({ error: "Analysis job not found." });
       return;
     }
     if (patch.filePath.split("/").includes("..")) {
       res.status(400).json({ error: "Invalid patch file path." });
-      return;
-    }
-    const projectRoot = path.resolve(job.workspaceRoot, "project");
-    const target = path.resolve(projectRoot, ...patch.filePath.split("/"));
-    if (!target.startsWith(projectRoot + path.sep)) {
-      res.status(400).json({ error: "Patch would write outside the project workspace." });
-      return;
-    }
-    if (!fs.existsSync(target)) {
-      res.status(404).json({ error: "Patch source file no longer exists." });
-      return;
-    }
-    const currentCode = fs.readFileSync(target, "utf8");
-    if (currentCode !== patch.originalCode) {
-      res.status(409).json({ error: "The source file changed after the patch was generated. Reject this patch and generate a new one." });
       return;
     }
     try {
@@ -473,82 +488,104 @@ export function createServerApp(jobManager = new JobManager()) {
       });
       return;
     }
-    fs.writeFileSync(target, patch.suggestedCode, "utf8");
-    patch.status = "accepted";
-    res.json({ patchId: patch.id, status: patch.status, filePath: patch.filePath });
+    let statusCode = 0;
+    let errorMessage = "";
+    await jobManager.withWorkspace(job.jobId, async (projectRoot) => {
+      const target = path.resolve(projectRoot, ...patch.filePath.split("/"));
+      if (!target.startsWith(projectRoot + path.sep)) {
+        statusCode = 400;
+        errorMessage = "Patch would write outside the project workspace.";
+        return;
+      }
+      if (!fs.existsSync(target)) {
+        statusCode = 404;
+        errorMessage = "Patch source file no longer exists.";
+        return;
+      }
+      const currentCode = fs.readFileSync(target, "utf8");
+      if (currentCode !== patch.originalCode) {
+        statusCode = 409;
+        errorMessage = "The source file changed after the patch was generated. Reject this patch and generate a new one.";
+        return;
+      }
+      fs.writeFileSync(target, patch.suggestedCode, "utf8");
+      await jobManager.saveWorkspace(job.jobId, projectRoot);
+    });
+    if (statusCode) {
+      res.status(statusCode).json({ error: errorMessage });
+      return;
+    }
+    const updatedPatch = await jobManager.updatePatch(patch.id, "accepted");
+    if (!updatedPatch) {
+      res.status(404).json({ error: "Patch not found." });
+      return;
+    }
+    res.json({ patchId: updatedPatch.id, status: updatedPatch.status, filePath: updatedPatch.filePath });
   });
 
-  app.post("/api/patches/:patchId/reject", (req, res) => {
-    const patch = patches.get(req.params.patchId);
+  app.post("/api/patches/:patchId/reject", async (req, res) => {
+    const patch = await jobManager.getPatch(req.params.patchId);
     if (!patch) {
       res.status(404).json({ error: "Patch not found." });
       return;
     }
-    patch.status = "rejected";
-    res.json({ patchId: patch.id, status: patch.status });
+    const updatedPatch = await jobManager.updatePatch(patch.id, "rejected");
+    if (!updatedPatch) {
+      res.status(404).json({ error: "Patch not found." });
+      return;
+    }
+    res.json({ patchId: updatedPatch.id, status: updatedPatch.status });
   });
 
   app.post("/api/jobs/:jobId/reanalyze", async (req, res) => {
-    const job = jobManager.get(req.params.jobId);
+    const job = await jobManager.get(req.params.jobId);
     if (!job) {
       res.status(404).json({ error: "Analysis job not found." });
       return;
     }
-    const previousResult = jobManager.getResult(job.jobId) as any;
-    jobManager.update(job.jobId, {
-      status: "running",
-      progress: 20,
-      statusMessage: "Re-running static analysis...",
+    if (job.status === "queued" || job.status === "running") {
+      res.status(202).json({ job });
+      return;
+    }
+    const previousResult = await jobManager.getResult(job.jobId);
+    if (!previousResult) {
+      res.status(409).json({ error: "Run the initial analysis before requesting a reanalysis." });
+      return;
+    }
+    const runId = randomUUID();
+    const queuedJob = await jobManager.update(job.jobId, {
+      analysisRunId: runId,
+      status: "queued",
+      progress: 0,
+      statusMessage: "Reanalysis queued.",
     });
     try {
-      const result = await analyzeWorkspace(path.join(job.workspaceRoot, "project")) as any;
-      const previousFindings = previousResult?.security?.violations || [];
-      const remainingFindings = result.security.violations as any[];
-      const previousIds = new Set(previousFindings.map((finding: any) => finding.id));
-      const remainingIds = new Set(remainingFindings.map((finding: any) => finding.id));
-      const removed = previousFindings.filter((finding: any) => !remainingIds.has(finding.id));
-      const added = remainingFindings.filter((finding: any) => !previousIds.has(finding.id));
-      jobManager.setResult(job.jobId, result);
-      jobManager.update(job.jobId, {
-        status: "completed",
-        progress: 100,
-        statusMessage: "Reanalysis completed.",
-      });
-      res.json({
-        job: jobManager.get(job.jobId),
-        result,
-        comparison: {
-          previousFindingCount: previousFindings.length,
-          currentFindingCount: remainingFindings.length,
-          removed,
-          added,
-          remaining: remainingFindings,
-        },
-      });
-    } catch (error: any) {
-      jobManager.update(job.jobId, {
+      await jobManager.enqueueAnalysis(job.jobId, runId);
+      res.status(202).json({ job: queuedJob });
+    } catch (error) {
+      await jobManager.update(job.jobId, {
         status: "failed",
         progress: 100,
-        statusMessage: error?.message || "Reanalysis failed.",
+        statusMessage: error instanceof Error ? error.message : "Reanalysis could not be queued.",
       });
-      res.status(500).json({ error: error?.message || "Reanalysis failed." });
+      res.status(503).json({ error: "Reanalysis could not be queued." });
     }
   });
 
   const webDist = path.resolve(process.cwd(), "web", "dist");
-  if (fs.existsSync(webDist)) {
+  if (options.serveStatic !== false && fs.existsSync(webDist)) {
     app.use(express.static(webDist));
     app.get(/^\/(?!api\/).*/, (_req, res) => {
       res.sendFile(path.join(webDist, "index.html"));
     });
   }
 
-  app.delete("/api/jobs/:jobId", (req, res) => {
-    if (!jobManager.get(req.params.jobId)) {
+  app.delete("/api/jobs/:jobId", async (req, res) => {
+    if (!await jobManager.get(req.params.jobId)) {
       res.status(404).json({ error: "Analysis job not found." });
       return;
     }
-    jobManager.delete(req.params.jobId);
+    await jobManager.delete(req.params.jobId);
     res.status(204).send();
   });
 

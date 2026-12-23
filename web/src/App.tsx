@@ -1,4 +1,6 @@
 import { ChangeEvent, useEffect, useRef, useState } from "react";
+import { upload as uploadToBlob } from "@vercel/blob/client";
+import { zipSync } from "fflate";
 
 const API =
   import.meta.env.VITE_API_URL ||
@@ -108,11 +110,40 @@ export default function App() {
     };
   }, []);
 
-  async function upload(form: FormData) {
+  async function submitUpload(
+    file: File,
+    originalName: string,
+    uploadType: "zip" | "directory",
+    uploadedFiles: number,
+    totalBytes: number,
+    localForm?: FormData,
+  ) {
     setUploading(true);
     setError("");
     try {
-      const response = await fetch(`${API}/api/projects/upload`, { method: "POST", body: form });
+      let body: BodyInit;
+      let headers: HeadersInit | undefined;
+      if (import.meta.env.PROD) {
+        const blob = await uploadToBlob(`uploads/${crypto.randomUUID()}.zip`, file, {
+          access: "private",
+          handleUploadUrl: "/api/blob-upload",
+          contentType: "application/zip",
+          clientPayload: JSON.stringify({ uploadType }),
+          multipart: file.size > 4 * 1024 * 1024,
+        });
+        body = JSON.stringify({
+          blobPath: blob.pathname,
+          originalName,
+          uploadedFiles,
+          totalBytes,
+          uploadType,
+        });
+        headers = { "Content-Type": "application/json" };
+      } else {
+        if (!localForm) throw new Error("The local project upload is unavailable.");
+        body = localForm;
+      }
+      const response = await fetch(`${API}/api/projects/upload`, { method: "POST", headers, body });
       const payload = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(payload.error || "Upload failed.");
       setJob(payload.job);
@@ -146,6 +177,9 @@ export default function App() {
         const resultPayload = await resultResponse.json();
         setResult(resultPayload.result);
         window.clearInterval(timer);
+      } else if (statusPayload.job.status === "failed") {
+        setError(statusPayload.job.statusMessage || "Analysis failed.");
+        window.clearInterval(timer);
       }
     }, 700);
     return () => window.clearInterval(timer);
@@ -154,9 +188,19 @@ export default function App() {
   function handleZip(event: ChangeEvent<HTMLInputElement>) {
     const file = event.target.files?.[0];
     if (!file) return;
+    if (!file.name.toLowerCase().endsWith(".zip")) {
+      setError("The uploaded project must be a ZIP archive.");
+      event.target.value = "";
+      return;
+    }
+    if (file.size > MAX_DIRECTORY_UPLOAD_BYTES) {
+      setError("The ZIP project exceeds the 50 MB upload limit.");
+      event.target.value = "";
+      return;
+    }
     const form = new FormData();
     form.append("project", file);
-    void upload(form);
+    void submitUpload(file, file.name, "zip", 1, file.size, form);
     event.target.value = "";
   }
 
@@ -188,12 +232,47 @@ export default function App() {
     }
 
     const form = new FormData();
-    for (const file of projectFiles) {
-      const relativePath = file.webkitRelativePath || file.name;
-      form.append("relativePaths", relativePath);
-      form.append("files", file, file.name);
+    if (import.meta.env.PROD) {
+      void (async () => {
+        try {
+          const archiveEntries: Record<string, Uint8Array> = {};
+          for (const file of projectFiles) {
+            archiveEntries[file.webkitRelativePath || file.name] = new Uint8Array(await file.arrayBuffer());
+          }
+          const archive = zipSync(archiveEntries);
+          const archiveBuffer = archive.buffer.slice(
+            archive.byteOffset,
+            archive.byteOffset + archive.byteLength,
+          ) as ArrayBuffer;
+          const archiveFile = new File([archiveBuffer], "directory-project.zip", {
+            type: "application/zip",
+          });
+          await submitUpload(
+            archiveFile,
+            "directory-project",
+            "directory",
+            projectFiles.length,
+            totalBytes,
+          );
+        } catch (uploadError: any) {
+          setError(uploadError.message || "Could not package the selected project directory.");
+        }
+      })();
+    } else {
+      for (const file of projectFiles) {
+        const relativePath = file.webkitRelativePath || file.name;
+        form.append("relativePaths", relativePath);
+        form.append("files", file, file.name);
+      }
+      void submitUpload(
+        new File([], "directory-project.zip"),
+        "directory-project",
+        "directory",
+        projectFiles.length,
+        totalBytes,
+        form,
+      );
     }
-    void upload(form);
     event.target.value = "";
   }
 
@@ -650,6 +729,7 @@ function FindingsView({
   const [selected, setSelected] = useState<any>(null);
   const [patch, setPatch] = useState<any>(null);
   const [comparison, setComparison] = useState<any>(null);
+  const [reanalyzing, setReanalyzing] = useState(false);
   const violations = result.security.violations.filter((finding: any) =>
     (severity === "ALL" || finding.severity === severity) &&
     (`${finding.routeId} ${finding.message}`.toLowerCase().includes(search.toLowerCase())),
@@ -698,23 +778,52 @@ function FindingsView({
   }
 
   async function reanalyze() {
-    const response = await fetch(`${API}/api/jobs/${job.jobId}/reanalyze`, { method: "POST" });
-    const payload = await response.json();
-    if (!response.ok) {
-      window.alert(payload.error || "Reanalysis failed.");
-      return;
+    if (reanalyzing) return;
+    setReanalyzing(true);
+    setComparison(null);
+    try {
+      const response = await fetch(`${API}/api/jobs/${job.jobId}/reanalyze`, { method: "POST" });
+      const payload = await response.json();
+      if (!response.ok) throw new Error(payload.error || "Reanalysis failed.");
+
+      const deadline = Date.now() + 30 * 60 * 1000;
+      let currentJob = payload.job;
+      while (currentJob.status === "queued" || currentJob.status === "running") {
+        if (Date.now() >= deadline) throw new Error("Reanalysis timed out. Check the job status and try again.");
+        await new Promise((resolve) => window.setTimeout(resolve, 1000));
+        const statusResponse = await fetch(`${API}/api/jobs/${job.jobId}/status`);
+        const statusPayload = await statusResponse.json();
+        if (!statusResponse.ok) throw new Error(statusPayload.error || "Could not check reanalysis status.");
+        currentJob = statusPayload.job;
+      }
+      if (currentJob.status !== "completed") {
+        throw new Error(currentJob.statusMessage || "Reanalysis failed.");
+      }
+
+      const resultsResponse = await fetch(`${API}/api/jobs/${job.jobId}/results`);
+      const resultsPayload = await resultsResponse.json();
+      if (!resultsResponse.ok) throw new Error(resultsPayload.error || "Could not load reanalysis results.");
+      onResultUpdate(resultsPayload.result);
+      setComparison(resultsPayload.comparison);
+      setSelected(null);
+      setPatch(null);
+    } catch (error: any) {
+      window.alert(error.message || "Reanalysis failed.");
+    } finally {
+      setReanalyzing(false);
     }
-    onResultUpdate(payload.result);
-    setComparison(payload.comparison);
-    setSelected(null);
-    setPatch(null);
   }
 
   return (
     <div>
-      {comparison && (
+      {reanalyzing ? (
         <div className="reanalysis-banner">
-          <strong>Reanalysis complete</strong>
+          <strong>Reanalysis running</strong>
+          <span>Waiting for the background analysis to finish.</span>
+        </div>
+      ) : comparison && (
+        <div className="reanalysis-banner">
+          <strong>{reanalyzing ? "Reanalysis running" : "Reanalysis complete"}</strong>
           <span>{comparison.previousFindingCount} findings before → {comparison.currentFindingCount} findings after</span>
           <span>{comparison.removed.length} removed</span>
           <span>{comparison.added.length} new</span>
@@ -770,6 +879,7 @@ function FindingsView({
           onAccept={acceptPatch}
           onReject={rejectPatch}
           onReanalyze={reanalyze}
+          reanalyzing={reanalyzing}
         />
       )}
     </div>
@@ -781,11 +891,13 @@ function PatchReview({
   onAccept,
   onReject,
   onReanalyze,
+  reanalyzing,
 }: {
   patch: any;
   onAccept: () => void;
   onReject: () => void;
   onReanalyze: () => void;
+  reanalyzing: boolean;
 }) {
   const originalLines = patch.originalCode.split("\n");
   const suggestedLines = patch.suggestedCode.split("\n");
@@ -832,7 +944,9 @@ function PatchReview({
           {patch.status === "accepted" ? (
             <>
               <span className="accepted-label">Applied to temporary workspace</span>
-              <button className="primary-button" onClick={onReanalyze}>Rerun ExpressFlow analysis</button>
+              <button className="primary-button" onClick={onReanalyze} disabled={reanalyzing}>
+                {reanalyzing ? "Reanalysis running..." : "Rerun ExpressFlow analysis"}
+              </button>
             </>
           ) : (
             <>

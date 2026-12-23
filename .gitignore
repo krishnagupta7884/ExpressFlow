@@ -42,5 +42,6 @@ desktop.ini
 # Temporary & Cache files
 .eslintcache
 .cache/
+.vercel/
 tmp/
 temp/

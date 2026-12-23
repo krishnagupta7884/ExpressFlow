@@ -62,13 +62,23 @@ async function main() {
     assert.strictEqual(download.headers.get("content-type"), "application/zip");
 
     const reanalyze = await fetch(`${base}/api/jobs/${jobId}/reanalyze`, { method: "POST" });
-    assert.strictEqual(reanalyze.status, 200);
+    assert.strictEqual(reanalyze.status, 202);
     const reanalyzePayload = await reanalyze.json();
-    assert.ok(reanalyzePayload.result.security);
-    assert.ok(reanalyzePayload.comparison);
+    assert.strictEqual(reanalyzePayload.job.status, "queued");
+    let reanalyzedStatus;
+    for (let index = 0; index < 30; index += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      const response = await fetch(`${base}/api/jobs/${jobId}/status`);
+      reanalyzedStatus = (await response.json()).job;
+      if (reanalyzedStatus.status === "completed" || reanalyzedStatus.status === "failed") break;
+    }
+    assert.strictEqual(reanalyzedStatus.status, "completed");
+    const reanalyzedResults = await fetch(`${base}/api/jobs/${jobId}/results`).then((response) => response.json());
+    assert.ok(reanalyzedResults.result.security);
+    assert.ok(reanalyzedResults.comparison);
     assert.strictEqual(
-      reanalyzePayload.comparison.previousFindingCount,
-      reanalyzePayload.comparison.currentFindingCount,
+      reanalyzedResults.comparison.previousFindingCount,
+      reanalyzedResults.comparison.currentFindingCount,
     );
 
     const directoryForm = new FormData();

@@ -2,7 +2,9 @@ export type JobStatus = "queued" | "running" | "completed" | "failed";
 
 export interface UploadedProjectMetadata {
   jobId: string;
-  workspaceRoot: string;
+  workspaceRoot?: string;
+  uploadType?: "zip" | "directory";
+  analysisRunId?: string;
   originalName: string;
   uploadedFiles: number;
   totalBytes: number;

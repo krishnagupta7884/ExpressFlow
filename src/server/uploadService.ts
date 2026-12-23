@@ -3,6 +3,7 @@ import * as path from "path";
 import AdmZip from "adm-zip";
 
 export const MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
+export const MAX_ARCHIVE_BYTES = 55 * 1024 * 1024;
 export const MAX_UNCOMPRESSED_BYTES = 100 * 1024 * 1024;
 export const MAX_FILES = 5000;
 
@@ -17,7 +18,7 @@ export function hasTraversal(fileName: string): boolean {
 
 export function validateAndExtractZip(zipPath: string, destination: string): { fileCount: number; bytes: number } {
   const zipBytes = fs.statSync(zipPath).size;
-  if (zipBytes > MAX_UPLOAD_BYTES) throw new Error("ZIP upload exceeds the 50 MB upload limit.");
+  if (zipBytes > MAX_ARCHIVE_BYTES) throw new Error("ZIP upload exceeds the 55 MB archive limit.");
 
   const zip = new AdmZip(zipPath);
   const entries = zip.getEntries();

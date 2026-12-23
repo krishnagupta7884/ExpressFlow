@@ -53,6 +53,7 @@ ExpressFlow/
 │   │   └── reporter/
 │   ├── server/                  # REST API and upload/job management
 │   └── shared/                  # IR types and configuration validation
+├── api/                         # Vercel API, queue, upload, and cleanup functions
 ├── web/src/                     # React interface
 ├── test/
 │   ├── fixtures/                # CLI and server test projects
@@ -61,7 +62,7 @@ ExpressFlow/
 │   ├── security.test.ts
 │   ├── run-test.js
 │   └── server.test.js
-├── render.yaml
+├── vercel.json
 ├── .env.example
 ├── WEB_DEPLOYMENT.md
 └── package.json
@@ -194,20 +195,27 @@ Copy-Item .env.example .env
 | `EXPRESSFLOW_LLM_ENDPOINT` | `https://api.groq.com/openai/v1/chat/completions` | Chat-completions endpoint |
 | `EXPRESSFLOW_LLM_MODEL` | `openai/gpt-oss-20b` | Provider model |
 | `VITE_API_URL` | localhost API in development | Frontend API base URL |
+| `DATABASE_URL` | unset | Neon Postgres connection for Vercel jobs and results |
+| `BLOB_READ_WRITE_TOKEN` | unset | Private Vercel Blob storage token |
+| `CRON_SECRET` | unset | Secret used to authorize scheduled cleanup |
 
 Static analysis and uploaded-project analysis work without LLM configuration. LLM-generated explanations and patches are marked as unverified. Generated patches must pass source parsing and are not applied until the user accepts them.
 
-## Deploy to Render
+## Deploy to Vercel
 
-The repository includes a Render Blueprint for a native Node.js web service.
-Push the repository to GitHub, then in Render choose **New → Blueprint** and
-select the repository. Render will build the API and web interface and start
-the combined service. The deployment uses the Render-provided `PORT` and checks
-`/api/health`.
+Import the GitHub repository into Vercel. The included `vercel.json` builds
+the Vite frontend as static output, routes API requests to Vercel Functions,
+and configures the background analysis queue and daily cleanup.
 
-The LLM integration is optional. To enable it, add `EXPRESSFLOW_LLM_API_KEY`
-in the Render service's environment settings. Uploaded workspaces and job state
-are temporary; a service restart clears active analyses.
+Connect a private Vercel Blob store and a Neon Postgres database to the Vercel
+project. Make sure the Blob connection provides `BLOB_READ_WRITE_TOKEN` and the
+database provides `DATABASE_URL`. Set a random `CRON_SECRET` in the project
+environment variables. Enable Vercel Queues for the project; the
+`expressflow-analysis` topic is configured in `vercel.json`.
+
+Add `EXPRESSFLOW_LLM_API_KEY` in the Vercel project settings to enable the
+optional LLM assistant. Uploads, jobs, results, and patches are stored outside
+the function instance; individual analysis sessions expire after 30 minutes.
 
 ## Tests
 
@@ -250,17 +258,16 @@ npm run build:web
    - Return source-linked findings with formal conditions and remediation
 
 4. **Presentation**
-   - Render CLI reports, ASCII/DOT/Mermaid graph views, and web analysis views
+   - CLI reports, ASCII/DOT/Mermaid graph views, and web analysis views
    - Provide optional LLM-generated explanations and proposed patches
 
 ## Deployment notes
 
-- ExpressFlow uses in-memory jobs and patch state.
-- Upload workspaces are cleaned every five minutes and expire after 30 minutes.
-- A restart removes active jobs and patches.
+- Vercel stores jobs, results, and patches in Postgres and uploaded workspaces in private Blob storage.
+- Analysis jobs run through Vercel Queues; retries are safe to process more than once.
+- Sessions expire after 30 minutes; scheduled cleanup removes expired records and blobs.
 - Uploaded projects are never executed.
-- Horizontal scaling requires a shared upload store and durable job queue.
-- Use HTTPS and set `CORS_ORIGIN` to the public frontend origin in production.
+- Vercel Functions have bounded execution time; unusually large projects may need to be split or analyzed elsewhere.
 
 See [WEB_DEPLOYMENT.md](./WEB_DEPLOYMENT.md) for the deployment guide.
 
