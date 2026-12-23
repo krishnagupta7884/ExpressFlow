@@ -18,6 +18,24 @@
       "maxDuration": 60
     }
   },
+  "rewrites": [
+    {
+      "source": "/api/health",
+      "destination": "/api/express?__expressPath=health"
+    },
+    {
+      "source": "/api/projects/:path*",
+      "destination": "/api/express?__expressPath=projects/:path*"
+    },
+    {
+      "source": "/api/jobs/:path*",
+      "destination": "/api/express?__expressPath=jobs/:path*"
+    },
+    {
+      "source": "/api/patches/:path*",
+      "destination": "/api/express?__expressPath=patches/:path*"
+    }
+  ],
   "crons": [
     {
       "path": "/api/cleanup",
