@@ -1,0 +1,10 @@
+services:
+  - type: web
+    name: expressflow
+    runtime: node
+    buildCommand: npm ci && npm run build && npm run build:web
+    startCommand: npm run server
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
